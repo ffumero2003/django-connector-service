@@ -1,0 +1,149 @@
+# Connector Service — A Caching API Gateway in Django REST Framework
+
+A small service that sits **in front of** an upstream public API (GitHub),
+returns a clean, predictable response, caches results in Redis, and handles
+upstream failures gracefully. Built over a weekend to learn Django/DRF
+hands-on, coming from a Flask background.
+
+> The point of the project is the **pattern**, not the size: a stable contract +
+> caching + resilience between two systems — the core of integration work.
+
+## What it does
+
+A client calls **my** endpoint (never GitHub directly). My service:
+
+1. Checks Redis for a cached answer.
+2. On a miss, calls GitHub with a timeout.
+3. Selects a few fields and returns them in a **fixed shape I define** (the contract).
+4. Stores that result in Redis with a short TTL.
+5. Retries with backoff if GitHub is unreachable; returns proper error codes.
+
+## Architecture
+
+Client ──▶ /api/github/<username>/
+
+│
+
+▼
+
+┌─────────────────────┐
+
+│ Connector Service │
+
+│ (Django + DRF) │
+
+│ │
+
+│ 1. check Redis ────┼──▶ Redis (cache, TTL)
+
+│ 2. miss → GitHub ──┼──▶ GitHub API (upstream)
+
+│ 3. reshape (contract)
+
+│ 4. cache + return │
+
+└─────────────────────┘
+
+│
+
+▼
+
+Clean JSON (5 fields)
+
+## Tech stack
+
+- **Django + Django REST Framework** — web framework + REST toolkit
+- **Redis (via Docker)** — in-memory cache (cache-aside, TTL expiry)
+- **requests** — outbound HTTP client for the upstream call
+
+## Endpoint
+
+`GET /api/github/<username>/`
+
+Returns:
+
+```json
+{
+  "username": "ffumero2003",
+  "name": null,
+  "public_repos": 34,
+  "followers": 0,
+  "profile_url": "https://github.com/ffumero2003"
+}
+```
+
+| Situation            | Response                                       |
+| -------------------- | ---------------------------------------------- |
+| Found                | `200` + clean JSON                             |
+| Unknown username     | `404` + `{ "error": "User '...' not found." }` |
+| GitHub unreachable   | `503` (after retries with backoff)             |
+| Other upstream error | `502`                                          |
+
+## How to run
+
+```bash
+# 1. Clone and enter
+git clone https://github.com/ffumero2003/django-connector-service.git
+cd django-connector-service
+
+# 2. Virtual environment + dependencies
+python3 -m venv venv
+source venv/bin/activate          # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+
+# 3. Start Redis in Docker
+docker run -d --name redis-cache -p 6379:6379 redis:7
+
+# 4. Run Django
+python manage.py migrate
+python manage.py runserver
+
+# 5. Try it
+#   http://127.0.0.1:8000/api/github/ffumero2003/
+```
+
+## Coming from Flask? Concept mapping
+
+| Flask                       | Django REST Framework                     |
+| --------------------------- | ----------------------------------------- |
+| `@app.route("/x")`          | `path("x/", View.as_view())` in `urls.py` |
+| view function `def x():`    | `APIView` subclass with `get()`           |
+| `jsonify(data)`             | `Response(data)`                          |
+| blueprint                   | an "app" (`startapp`)                     |
+| scattered `app.config[...]` | centralized `settings.py`                 |
+
+## Design decisions
+
+- **Stable contract over passthrough.** GitHub returns ~30 fields; I select 5 and
+  return them in a shape I control. This **decouples consumers from the upstream** —
+  if GitHub changes its response, I fix one mapping line and my output stays
+  identical, so downstream callers never change their code. With one consumer this
+  is more than strictly needed; the pattern earns its keep when many systems depend
+  on a changing upstream.
+
+- **Cache-aside with Redis + TTL.** Check cache → miss → fetch → store with a 60s
+  expiry → return. Avoids re-calling GitHub for repeat requests and respects its
+  rate limit (60 req/hr unauthenticated). The TTL means cached answers auto-expire
+  rather than going stale.
+
+- **Bounded outbound calls.** Every upstream call has a `timeout` so one slow
+  dependency can't hang the service and pile up requests.
+
+- **Retry with backoff.** Transient upstream failures are retried with increasing
+  waits before giving up with a clean status code, instead of crashing.
+
+## Honest limitations
+
+- **Local Redis & single instance** — not a clustered/production cache setup.
+- **One upstream, one endpoint** — a focused demo, not a full gateway.
+- **No auth / no database** — intentionally out of scope; the focus is the
+  connector + cache pattern.
+- **Fixed TTL** — a real version would tune TTLs per resource and add a rate-limit
+  guard on the service's own endpoint.
+
+## If I took it further
+
+- Endpoint versioning (`/api/v1/...`) to evolve the contract without breaking callers.
+- Tests asserting the output contract (so an accidental shape change fails CI).
+- Per-endpoint cache TTLs + a Redis-based rate limiter on my own API.
+- Run upstream calls and caching behind async for higher throughput.
