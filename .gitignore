@@ -1,0 +1,16 @@
+# Virtual environment (the "pantry" — never commit)
+venv/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Django local database + logs
+db.sqlite3
+*.log
+
+# Secrets / environment
+.env
+
+# macOS junk
+.DS_Store
